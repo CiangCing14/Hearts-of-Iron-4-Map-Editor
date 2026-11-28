@@ -9,6 +9,7 @@
 #include <QDoubleSpinBox>
 #include <QGroupBox>
 #include <QHBoxLayout>
+#include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -19,6 +20,7 @@
 #include <QVBoxLayout>
 #include <algorithm>
 
+#include "dialogs.h"
 #include "mapdata.h"
 
 StateEditor::StateEditor(MapData *map, QWidget *parent) : QWidget(parent), m_map(map)
@@ -56,6 +58,32 @@ StateEditor::StateEditor(MapData *map, QWidget *parent) : QWidget(parent), m_map
                              "megalopolis"})
         m_category->addItem(c);
     form->addRow("类别", m_category);
+    m_supplyArea = new QComboBox;
+    form->addRow("补给区域", m_supplyArea);
+    m_airRegionId = new QSpinBox;
+    m_airRegionId->setRange(0, 99999);
+    m_airRegionId->setSpecialValueText("（不修改）");
+    m_airRegionId->setToolTip("输入陆地战略区域 ID；0 表示不修改。");
+    auto *airRow = new QWidget;
+    auto *airLay = new QHBoxLayout(airRow);
+    airLay->setContentsMargins(0, 0, 0, 0);
+    airLay->setSpacing(3);
+    airLay->addWidget(m_airRegionId, 1);
+    m_newAir = new QPushButton("新建空域");
+    m_deleteAir = new QPushButton("删除空域");
+    airLay->addWidget(m_newAir);
+    airLay->addWidget(m_deleteAir);
+    form->addRow("空域 ID（0=不修改）", airRow);
+    auto *airNameRow = new QWidget;
+    auto *airNameLay = new QHBoxLayout(airNameRow);
+    airNameLay->setContentsMargins(0, 0, 0, 0);
+    airNameLay->setSpacing(3);
+    m_airName = new QLineEdit;
+    m_airName->setPlaceholderText("当前空域的显示名称");
+    m_renameAir = new QPushButton("保存名称");
+    airNameLay->addWidget(m_airName, 1);
+    airNameLay->addWidget(m_renameAir);
+    form->addRow("空域名称", airNameRow);
     m_manpower = new QSpinBox;
     m_manpower->setRange(0, 100000000);
     m_manpower->setSingleStep(10000);
@@ -161,6 +189,9 @@ StateEditor::StateEditor(MapData *map, QWidget *parent) : QWidget(parent), m_map
         m_country->addItem(QString("%1 — %2").arg(c.tag, c.name), c.tag);
 
     connect(m_apply, &QPushButton::clicked, this, &StateEditor::applyBase);
+    connect(m_newAir, &QPushButton::clicked, this, &StateEditor::newAirZone);
+    connect(m_deleteAir, &QPushButton::clicked, this, &StateEditor::deleteAirZone);
+    connect(m_renameAir, &QPushButton::clicked, this, &StateEditor::renameAirZone);
     connect(m_addTile, &QPushButton::clicked, this, &StateEditor::addCurrentTile);
     connect(m_removeTile, &QPushButton::clicked, this, &StateEditor::removeSelectedTiles);
     connect(m_splitTiles, &QPushButton::clicked, this, &StateEditor::splitSelectedTiles);
@@ -217,6 +248,10 @@ void StateEditor::updateEnabled()
     const bool has = (m_stateId > 0 && m_map->state(m_stateId));
     for (QWidget *w : {static_cast<QWidget *>(m_name), static_cast<QWidget *>(m_displayName),
                        static_cast<QWidget *>(m_category),
+                       static_cast<QWidget *>(m_supplyArea),
+                       static_cast<QWidget *>(m_airRegionId), static_cast<QWidget *>(m_airName),
+                       static_cast<QWidget *>(m_newAir), static_cast<QWidget *>(m_deleteAir),
+                       static_cast<QWidget *>(m_renameAir),
                        static_cast<QWidget *>(m_manpower), static_cast<QWidget *>(m_owner),
                        static_cast<QWidget *>(m_controller), static_cast<QWidget *>(m_cores),
                        static_cast<QWidget *>(m_supplies),
@@ -231,6 +266,14 @@ void StateEditor::updateEnabled()
         w->setEnabled(has);
     for (QSpinBox *sp : m_resources)
         sp->setEnabled(has);
+    m_newAir->setEnabled(has && m_tile > 0 && m_map->def(m_tile) &&
+                         !m_map->def(m_tile)->sea && !m_map->def(m_tile)->lake);
+    const int airId = m_airRegionId->value();
+    const bool airValid = has && airId > 0 && m_map->region(airId) &&
+                          !m_map->regionIsNaval(airId);
+    m_deleteAir->setEnabled(airValid);
+    m_airName->setEnabled(airValid);
+    m_renameAir->setEnabled(airValid);
 }
 
 void StateEditor::refresh()
@@ -255,6 +298,7 @@ void StateEditor::refresh()
         m_tiles->clear();
         m_events->clear();
         m_vpName->clear();
+        m_airName->clear();
         m_vpName->setEnabled(false);
         m_updating = false;
         updateEnabled();
@@ -282,6 +326,30 @@ void StateEditor::refresh()
         m_vpName->setText(hasVp ? m_map->tileVictoryPointName(m_tile) : QString());
         if (m_category->findText(st->category) < 0) m_category->addItem(st->category);
         m_category->setCurrentText(st->category);
+
+        m_supplyArea->clear();
+        m_supplyArea->addItem("（无）", 0);
+        for (const SupplyArea &a : m_map->supplyAreas) {
+            const QString label = m_map->localised(a.name, QString("补给区 %1").arg(a.id));
+            m_supplyArea->addItem(QString("%1 — %2").arg(a.id).arg(label), a.id);
+        }
+        const int areaIdx = m_supplyArea->findData(m_map->supplyAreaOfState(st->id));
+        m_supplyArea->setCurrentIndex(areaIdx >= 0 ? areaIdx : 0);
+
+        int curRid = 0;
+        if (!st->provinces.isEmpty()) {
+            curRid = m_map->provToRegion.value(st->provinces.first(), 0);
+            for (int p : st->provinces)
+                if (m_map->provToRegion.value(p, 0) != curRid) { curRid = 0; break; }
+        }
+        {
+            QSignalBlocker ab(m_airRegionId), nb(m_airName);
+            m_airRegionId->setValue(curRid > 0 ? curRid : 0);
+            const StrategicRegion *air = curRid > 0 ? m_map->region(curRid) : nullptr;
+            m_airName->setText(air ? m_map->localised(air->name, QString("空域 %1").arg(air->id))
+                                   : QString());
+        }
+
         m_manpower->setValue(st->manpower);
         m_supplies->setValue(st->localSupplies);
         for (auto it = m_resources.constBegin(); it != m_resources.constEnd(); ++it)
@@ -340,6 +408,15 @@ void StateEditor::applyBase()
         QMessageBox::warning(this, "名称无效", "省份名称（本地化键）不能为空。");
         return;
     }
+    const int requestedAir = m_airRegionId->value();
+    if (requestedAir > 0) {
+        const StrategicRegion *r = m_map->region(requestedAir);
+        if (!r || m_map->regionIsNaval(requestedAir)) {
+            QMessageBox::warning(this, "空域 ID 无效",
+                                 QString("找不到陆地空域 %1。").arg(requestedAir));
+            return;
+        }
+    }
     const QString oldKey = st->name.isEmpty() ? QString("STATE_%1").arg(st->id) : st->name;
     st->name = name;
     const QString display = m_displayName->text().trimmed();
@@ -355,6 +432,10 @@ void StateEditor::applyBase()
                 QMessageBox::warning(this, "胜利点名称写入失败", locErr);
     }
     st->category = m_category->currentText().trimmed();
+    const int areaId = m_supplyArea->currentData().toInt();
+    if (areaId != m_map->supplyAreaOfState(st->id))
+        m_map->assignStateToSupplyArea(st->id, areaId);
+    if (requestedAir > 0) m_map->assignStateToStrategicRegion(st->id, requestedAir);
     st->manpower = m_manpower->value();
     if (!qFuzzyCompare(st->localSupplies + 1.0, m_supplies->value() + 1.0)) {
         st->localSupplies = m_supplies->value();
@@ -391,10 +472,90 @@ void StateEditor::applyBase()
     refresh();
 }
 
+void StateEditor::newAirZone()
+{
+    StateDef *st = m_stateId > 0 ? m_map->state(m_stateId) : nullptr;
+    if (!st) return;
+    const ProvinceDef *d = m_map->def(m_tile);
+    if (!d || d->sea || d->lake) {
+        QMessageBox::information(this, "新建空域", "请先选择一个陆地地块。");
+        return;
+    }
+    int id = m_map->nextStrategicRegionId();
+    QString name = "新空域";
+    if (!askIdAndName(this, "新建空域", "空域 ID：", id, "空域名称：", name, &id, &name))
+        return;
+    if (m_map->region(id)) {
+        QMessageBox::warning(this, "空域已存在", QString("空域 ID %1 已存在。").arg(id));
+        return;
+    }
+    QString err;
+    const int created = m_map->createAirZone(m_tile, id, name, &err);
+    if (created <= 0) {
+        QMessageBox::warning(this, "新建空域失败", err);
+        return;
+    }
+    if (!st->provinces.isEmpty())
+        m_map->assignStateToStrategicRegion(st->id, id);
+    m_airRegionId->setValue(created);
+    emit mapEdited();
+    refresh();
+}
+
+void StateEditor::renameAirZone()
+{
+    const int id = m_airRegionId->value();
+    StrategicRegion *r = id > 0 ? m_map->region(id) : nullptr;
+    if (!r || m_map->regionIsNaval(id)) {
+        QMessageBox::warning(this, "无法修改空域", "请先选择一个有效的陆地空域 ID。");
+        return;
+    }
+    const QString display = m_airName->text().trimmed();
+    if (display.isEmpty()) {
+        QMessageBox::warning(this, "名称无效", "空域名称不能为空。");
+        return;
+    }
+    QString err;
+    if (!m_map->setLocalisation(r->name, display, &err)) {
+        QMessageBox::warning(this, "名称写入失败", err);
+        return;
+    }
+    m_map->dirty = true;
+    emit mapEdited();
+    refresh();
+}
+
+void StateEditor::deleteAirZone()
+{
+    const int id = m_airRegionId->value();
+    const StrategicRegion *r = id > 0 ? m_map->region(id) : nullptr;
+    if (!r || m_map->regionIsNaval(id)) return;
+    const QString display = m_map->localised(r->name, QString("空域 %1").arg(id));
+    if (QMessageBox::question(this, "删除空域",
+                              QString("确定删除空域 %1（%2）吗？\n"
+                                      "它包含的陆地地块会变为无空域，不会删除地块本身。")
+                                  .arg(id).arg(display))
+        != QMessageBox::Yes)
+        return;
+    QString err;
+    if (!m_map->deleteAirZone(id, &err)) {
+        QMessageBox::warning(this, "删除空域失败", err);
+        return;
+    }
+    m_airRegionId->setValue(0);
+    emit mapEdited();
+    refresh();
+}
+
 void StateEditor::addCurrentTile()
 {
     if (m_stateId <= 0 || m_tile < 0) {
         QMessageBox::information(this, "没有地块", "请先在地图上选择地块。");
+        return;
+    }
+    const ProvinceDef *d = m_map->def(m_tile);
+    if (!d || d->sea || d->lake) {
+        QMessageBox::information(this, "海洋地块", "海洋地块不能划入陆地省份。");
         return;
     }
     m_map->assignTilesToState(QVector<int>() << m_tile, m_stateId);
@@ -427,7 +588,23 @@ void StateEditor::splitSelectedTiles()
                               QString("把选中的 %1 个地块拆分为新省份？").arg(tiles.size()))
         != QMessageBox::Yes)
         return;
-    const int newId = m_map->createState(tiles);
+    int newId = m_map->nextStateId();
+    QString newName = "新省份";
+    if (!askIdAndName(this, "拆分省份", "新省份 ID：", newId, "省份名称：", newName,
+                      &newId, &newName))
+        return;
+    if (m_map->state(newId)) {
+        QMessageBox::warning(this, "省份已存在", QString("省份 ID %1 已存在。").arg(newId));
+        return;
+    }
+    const QString key = QString("STATE_%1").arg(newId);
+    const int created = m_map->createState(tiles, key, newId);
+    if (created <= 0) {
+        QMessageBox::warning(this, "拆分省份失败", "选中的地块不是有效的陆地地块。");
+        return;
+    }
+    m_map->setLocalisation(key, newName);
+    newId = created;
     m_stateId = newId;
     emit mapEdited();
     emit stateSelected(newId);
@@ -467,8 +644,26 @@ void StateEditor::createNewState()
 {
     QVector<int> tiles;
     if (m_tile > 0) tiles << m_tile;
-    const int id = m_map->createState(tiles);
-    m_stateId = id;
+    if (tiles.isEmpty()) {
+        QMessageBox::warning(this, "新建省份失败", "请先选择一个陆地地块。");
+        return;
+    }
+    int id = m_map->nextStateId();
+    QString name = "新省份";
+    if (!askIdAndName(this, "新建省份", "省份 ID：", id, "省份名称：", name, &id, &name))
+        return;
+    if (m_map->state(id)) {
+        QMessageBox::warning(this, "省份已存在", QString("省份 ID %1 已存在。").arg(id));
+        return;
+    }
+    const QString key = QString("STATE_%1").arg(id);
+    const int created = m_map->createState(tiles, key, id);
+    if (created <= 0) {
+        QMessageBox::warning(this, "新建省份失败", "请先选择一个陆地地块。");
+        return;
+    }
+    m_map->setLocalisation(key, name);
+    m_stateId = created;
     emit mapEdited();
     emit stateSelected(id);
     refresh();

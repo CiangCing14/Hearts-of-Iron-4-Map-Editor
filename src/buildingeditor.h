@@ -35,6 +35,7 @@ private:
     void replaceRailwayPath();
     void editRailwayLevel();
     void assignRegion();
+    void assignSeaRegion();
     void writeNow();
     void applyCounts();
     void applyTileCounts();
@@ -64,6 +65,8 @@ private:
     QPushButton *m_railLevel;
     QComboBox *m_region;
     QPushButton *m_assignRegion;
+    QComboBox *m_seaRegion;
+    QPushButton *m_assignSea;
     QPushButton *m_write;
     QMap<QString, QSpinBox *> m_counts;
     QPushButton *m_applyCounts;

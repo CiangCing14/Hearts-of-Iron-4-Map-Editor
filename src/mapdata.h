@@ -47,7 +47,18 @@ struct StrategicRegion {
     int id = 0;
     QString name;
     QString file;
+    QString navalTerrain;
+    bool naval = false;
+    bool isNew = false;                  // created in the editor, no source file yet
     QVector<int> provinces;
+};
+
+struct SupplyArea {
+    int id = 0;
+    QString name;
+    int value = 0;
+    QVector<int> states;
+    QString file;
 };
 
 struct Building {
@@ -116,10 +127,12 @@ struct MapSnapshot {
     QVector<Building> buildings;
     QVector<Railway> railways;
     QVector<StrategicRegion> regions;
+    QVector<SupplyArea> supplyAreas;
     QHash<QString, QString> localisation;
     QMap<QString, QString> locEdits;
     QMap<int, QString> stateSourceOverrides;
     QSet<QString> deletedStateFiles;
+    QMap<int, QString> deletedSeaZoneFiles;
     QMap<int, int> tileBuildingLimits;
 };
 
@@ -145,7 +158,10 @@ enum class MapMode {
     Continent,      // continent colouring
     Strategic,      // strategic region colouring
     Buildings,      // strategic regions + building/railway overlay
-    Railways        // dedicated railway view
+    Railways,       // dedicated railway view
+    SupplyArea,     // supply area colouring (states)
+    AirZone,        // land strategic regions (air zones)
+    NavalZone       // sea strategic regions (naval zones)
 };
 
 enum class EditLayer { Province = 0, Terrain, Height };
@@ -175,6 +191,9 @@ public:
     QStringList continents;
     QVector<StrategicRegion> regions;
     QHash<int, int> provToRegion;                // tile -> strategic region id
+    QVector<SupplyArea> supplyAreas;             // map/supplyareas/*.txt
+    QHash<int, int> stateSupplyArea;             // state id -> supply area id
+    bool supplyAreasDirty = false;
     QVector<Building> buildings;
     QMap<int, int> tileBuildingLimits;      // 旧版地块上限（保留兼容读取）
     QMap<QString, int> stateCategorySlots;  // 类别 -> local_building_slots
@@ -257,6 +276,7 @@ public:
     void setStateControllerAt(int stateId, const QString &tag, const QDate &date);
     void setStateCoreAt(int stateId, const QString &tag, const QDate &date);
     int fillAdjacentEmptyTiles(int stateId);
+    int fillAdjacentEmptySeaTiles(int zoneId);
     bool loadBuildings();
     bool loadRailways();
     bool writeBuildings(QString *err = nullptr);
@@ -273,7 +293,21 @@ public:
     bool addRailway(int level, const QVector<int> &provinces);
     QVector<int> buildRailwayPath(const QVector<int> &waypoints) const;
     QVector<int> shortestProvincePath(int from, int to) const;
+    StrategicRegion *region(int regionId);
+    const StrategicRegion *region(int regionId) const;
     bool assignStateToStrategicRegion(int stateId, int regionId);
+    bool assignTileToStrategicRegion(int tileId, int regionId);
+    bool removeTileFromStrategicRegions(int tileId);
+    int createSeaZone(int tileId, int requestedId, const QString &displayName,
+                      QString *err = nullptr);
+    bool deleteSeaZone(int zoneId, QString *err = nullptr);
+    bool deleteAirZone(int zoneId, QString *err = nullptr);
+    int createAirZone(int tileId, int requestedId, const QString &displayName,
+                      QString *err = nullptr);
+    bool regionIsNaval(int regionId) const;
+    int supplyAreaOfState(int stateId) const;
+    bool assignStateToSupplyArea(int stateId, int areaId);
+    bool saveSupplyAreas(QString *err = nullptr);
     bool countryExists(const QString &tag) const;
     bool createCountry(const QString &tag, uint32_t color, QString *err = nullptr);
     QMap<QString, int> stateBuildingCounts(int stateId) const;
@@ -295,6 +329,7 @@ public:
     QString writeBaseDir;               // 临时：saveTo 的目标目录
     QSet<QString> newCountryTags;       // 待保存的新国家 TAG
     QSet<QString> deletedStateFiles;    // 待从项目目录删除的 state 文件名
+    QMap<int, QString> deletedSeaZoneFiles; // id -> original strategic region file (empty for new)
     int regenerateBuildingsForState(int stateId, QString *err = nullptr, int minCount = 120);
     void removeStateEventAt(int stateId, const QDate &date);
 
@@ -329,7 +364,10 @@ public:
     bool loadCountries(QString *err = nullptr);
     void rebuildStateIndex();
     bool statesDirty() const;
-    int createState(const QVector<int> &tiles, const QString &nameKey = QString());
+    int nextStateId() const;
+    int nextStrategicRegionId() const;
+    int createState(const QVector<int> &tiles, const QString &nameKey = QString(),
+                    int requestedId = -1);
     bool assignTilesToState(const QVector<int> &tiles, int stateId);
     bool removeTilesFromStates(const QVector<int> &tiles);
     bool deleteState(int stateId, QString *err = nullptr);

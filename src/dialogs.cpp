@@ -32,6 +32,57 @@ static QIcon swatch(uint32_t c, int size = 16)
     return QIcon(pm);
 }
 
+class IdNameDialog : public QDialog
+{
+public:
+    IdNameDialog(QWidget *parent, const QString &title, const QString &idLabel, int defaultId,
+                 const QString &nameLabel, const QString &defaultName)
+        : QDialog(parent)
+    {
+        setWindowTitle(title);
+        setMinimumWidth(340);
+        auto *form = new QFormLayout;
+        m_id = new QSpinBox;
+        m_id->setRange(1, 999999);
+        m_id->setValue(defaultId > 0 ? defaultId : 1);
+        form->addRow(idLabel, m_id);
+        m_name = new QLineEdit(defaultName);
+        m_name->selectAll();
+        form->addRow(nameLabel, m_name);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        connect(buttons, &QDialogButtonBox::accepted, this, &IdNameDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+        auto *v = new QVBoxLayout(this);
+        v->addLayout(form);
+        v->addWidget(buttons);
+        m_name->setFocus();
+    }
+    int id() const { return m_id->value(); }
+    QString name() const { return m_name->text().trimmed(); }
+    void accept() override
+    {
+        if (name().isEmpty()) {
+            QMessageBox::warning(this, "名称无效", "名称不能为空。");
+            return;
+        }
+        QDialog::accept();
+    }
+
+private:
+    QSpinBox *m_id = nullptr;
+    QLineEdit *m_name = nullptr;
+};
+
+bool askIdAndName(QWidget *parent, const QString &title, const QString &idLabel, int defaultId,
+                  const QString &nameLabel, const QString &defaultName, int *id, QString *name)
+{
+    IdNameDialog dlg(parent, title, idLabel, defaultId, nameLabel, defaultName);
+    if (dlg.exec() != QDialog::Accepted) return false;
+    if (id) *id = dlg.id();
+    if (name) *name = dlg.name();
+    return true;
+}
+
 // ===========================================================================
 // ProvincePropertiesDialog
 // ===========================================================================
@@ -687,7 +738,26 @@ void StateManagerDialog::newState()
 {
     QVector<int> tiles;
     if (m_currentTile > 0) tiles << m_currentTile;
-    const int id = m_map->createState(tiles);
+    if (tiles.isEmpty()) {
+        QMessageBox::information(this, "无法新建", "请先选择一个陆地地块。");
+        return;
+    }
+    int id = m_map->nextStateId();
+    QString name = "新省份";
+    if (!askIdAndName(this, "新建省份", "省份 ID：", id, "省份名称：", name, &id, &name))
+        return;
+    if (m_map->state(id)) {
+        QMessageBox::warning(this, "省份已存在", QString("省份 ID %1 已存在。").arg(id));
+        return;
+    }
+    const QString key = QString("STATE_%1").arg(id);
+    const int created = m_map->createState(tiles, key, id);
+    if (created <= 0) {
+        QMessageBox::information(this, "无法新建", "请先选择一个陆地地块；海洋地块不能新建省份。");
+        return;
+    }
+    m_map->setLocalisation(key, name);
+    id = created;
     reload();
     for (int r = 0; r < m_table->rowCount(); ++r)
         if (m_table->item(r, 0)->data(Qt::UserRole).toInt() == id) {
@@ -819,7 +889,23 @@ StatePropertiesDialog::StatePropertiesDialog(MapData *map, int stateId, int curr
                                  QString("把选中的 %1 个地块从本省份拆出，建立新省份？").arg(tiles.size()))
             != QMessageBox::Yes)
             return;
-        const int newId = m_map->createState(tiles);
+        int newId = m_map->nextStateId();
+        QString newName = "新省份";
+        if (!askIdAndName(this, "拆分省份", "新省份 ID：", newId, "省份名称：", newName,
+                          &newId, &newName))
+            return;
+        if (m_map->state(newId)) {
+            QMessageBox::warning(this, "省份已存在", QString("省份 ID %1 已存在。").arg(newId));
+            return;
+        }
+        const QString key = QString("STATE_%1").arg(newId);
+        const int created = m_map->createState(tiles, key, newId);
+        if (created <= 0) {
+            QMessageBox::information(this, "拆分失败", "选中的地块包含海洋或无效地块。");
+            return;
+        }
+        m_map->setLocalisation(key, newName);
+        newId = created;
         for (int t : tiles) m_provList.removeAll(t);
         refreshTiles();
         emit stateChanged(newId);

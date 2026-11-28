@@ -147,6 +147,7 @@ private:
     QPointF m_lastPaint;
     bool m_spaceDown = false;
     bool m_qDown = false;
+    bool m_eDown = false;
     QSet<int> m_keysDown;
     class QTimer *m_panTimer = nullptr;
 

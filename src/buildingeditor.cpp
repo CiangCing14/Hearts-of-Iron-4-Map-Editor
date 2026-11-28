@@ -158,13 +158,20 @@ BuildingEditor::BuildingEditor(MapData *map, QWidget *parent) : QWidget(parent),
     rl->addWidget(new QLabel("按住 Ctrl 在地图上选择两个及以上地块。"));
     v->addWidget(rbox);
 
-    auto *sbox = new QGroupBox("战略区域（strategicregions/）");
+    auto *sbox = new QGroupBox("空域 / 海域（strategicregions/）");
     auto *sl = new QVBoxLayout(sbox);
+    sl->addWidget(new QLabel("空域（本省全部陆地地块）"));
     m_region = new QComboBox;
     m_region->setEditable(true);
     sl->addWidget(m_region);
-    m_assignRegion = new QPushButton("把本省全部地块加入该战略区域");
+    m_assignRegion = new QPushButton("把本省全部地块加入该空域");
     sl->addWidget(m_assignRegion);
+    sl->addWidget(new QLabel("海域（仅用于选中的海洋地块）"));
+    m_seaRegion = new QComboBox;
+    m_seaRegion->setEditable(true);
+    sl->addWidget(m_seaRegion);
+    m_assignSea = new QPushButton("把当前地块划入该海域");
+    sl->addWidget(m_assignSea);
     v->addWidget(sbox);
 
     m_write = new QPushButton("保存说明（不会写入游戏）");
@@ -178,6 +185,7 @@ BuildingEditor::BuildingEditor(MapData *map, QWidget *parent) : QWidget(parent),
     connect(m_railReplace, &QPushButton::clicked, this, &BuildingEditor::replaceRailwayPath);
     connect(m_railLevel, &QPushButton::clicked, this, &BuildingEditor::editRailwayLevel);
     connect(m_assignRegion, &QPushButton::clicked, this, &BuildingEditor::assignRegion);
+    connect(m_assignSea, &QPushButton::clicked, this, &BuildingEditor::assignSeaRegion);
     connect(m_write, &QPushButton::clicked, this, &BuildingEditor::writeNow);
     connect(m_applyCounts, &QPushButton::clicked, this, &BuildingEditor::applyCounts);
     connect(m_rebuild, &QPushButton::clicked, this, &BuildingEditor::rebuildModels);
@@ -214,6 +222,17 @@ void BuildingEditor::refresh()
         m_delete->setEnabled(false);
         m_railway->setEnabled(false);
         m_assignRegion->setEnabled(false);
+        m_seaRegion->clear();
+        for (const StrategicRegion &r : m_map->regions)
+            if (m_map->regionIsNaval(r.id))
+                m_seaRegion->addItem(QString("%1 — %2").arg(r.id).arg(r.name), r.id);
+        const ProvinceDef *td = m_map->def(m_tile);
+        const bool seaTile = td && (td->sea || td->lake);
+        m_assignSea->setEnabled(seaTile && m_seaRegion->count() > 0);
+        if (seaTile) {
+            const int si = m_seaRegion->findData(m_map->provToRegion.value(m_tile, 0));
+            if (si >= 0) m_seaRegion->setCurrentIndex(si);
+        }
         m_applyCounts->setEnabled(false);
         m_rebuild->setEnabled(false);
         m_applyTile->setEnabled(false);
@@ -281,15 +300,25 @@ void BuildingEditor::refresh()
     m_railway->setEnabled(m_selection.size() >= 2);
     m_assignRegion->setEnabled(!m_map->regions.isEmpty());
 
-    if (m_region->count() != m_map->regions.size()) {
-        m_region->clear();
-        for (const StrategicRegion &r : m_map->regions)
+    m_region->clear();
+    for (const StrategicRegion &r : m_map->regions)
+        if (!m_map->regionIsNaval(r.id))
             m_region->addItem(QString("%1 — %2").arg(r.id).arg(r.name), r.id);
-    }
+    m_seaRegion->clear();
+    for (const StrategicRegion &r : m_map->regions)
+        if (m_map->regionIsNaval(r.id))
+            m_seaRegion->addItem(QString("%1 — %2").arg(r.id).arg(r.name), r.id);
     int curRid = 0;
     if (!st->provinces.isEmpty()) curRid = m_map->provToRegion.value(st->provinces.first(), 0);
     const int idx = m_region->findData(curRid);
     if (idx >= 0) m_region->setCurrentIndex(idx);
+    const ProvinceDef *curDef = m_map->def(m_tile);
+    const bool seaTile = curDef && (curDef->sea || curDef->lake);
+    m_assignSea->setEnabled(seaTile && m_seaRegion->count() > 0);
+    if (seaTile) {
+        const int si = m_seaRegion->findData(m_map->provToRegion.value(m_tile, 0));
+        if (si >= 0) m_seaRegion->setCurrentIndex(si);
+    }
 
     m_railList->clear();
     for (int i = 0; i < m_map->railways.size(); ++i) {
@@ -414,6 +443,22 @@ void BuildingEditor::assignRegion()
     if (sid <= 0 || m_region->currentData().toInt() <= 0) return;
     if (m_map->assignStateToStrategicRegion(sid, m_region->currentData().toInt())) {
         emit statusMessage("已把本省加入战略区域");
+        emit mapEdited();
+        refresh();
+    }
+}
+
+void BuildingEditor::assignSeaRegion()
+{
+    const ProvinceDef *d = m_map ? m_map->def(m_tile) : nullptr;
+    if (!d || (!d->sea && !d->lake)) {
+        QMessageBox::information(this, "海域", "请先在海洋地块上点击，再选择海域。");
+        return;
+    }
+    const int rid = m_seaRegion->currentData().toInt();
+    if (rid <= 0) return;
+    if (m_map->assignTileToStrategicRegion(m_tile, rid)) {
+        emit statusMessage(QString("已把地块 %1 划入海域 %2").arg(m_tile).arg(rid));
         emit mapEdited();
         refresh();
     }

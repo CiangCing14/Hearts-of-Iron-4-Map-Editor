@@ -8,6 +8,7 @@ class MapView;
 class MiniMap;
 class StateEditor;
 class BuildingEditor;
+class SeaEditor;
 class QAction;
 class QActionGroup;
 class QCheckBox;
@@ -69,6 +70,7 @@ private:
     void editStateSource(int stateId);
     void editStateOfTile();
     void newStateFromTile();
+    int createStateInteractive(const QVector<int> &tiles);
     void setDate(const QDate &date);
     void updateCountryPanel();
     void assignOwner(bool controller);
@@ -83,6 +85,7 @@ private:
     MiniMap *m_minimap = nullptr;
     StateEditor *m_stateEditor = nullptr;
     BuildingEditor *m_buildingEditor = nullptr;
+    SeaEditor *m_seaEditor = nullptr;
 
     QLabel *m_coords = nullptr;
     QLabel *m_hoverInfo = nullptr;

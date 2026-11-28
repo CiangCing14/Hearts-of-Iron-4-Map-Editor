@@ -31,6 +31,9 @@ signals:
 
 private:
     void applyBase();
+    void deleteAirZone();
+    void newAirZone();
+    void renameAirZone();
     void applyCores();
     void addCurrentTile();
     void removeSelectedTiles();
@@ -50,7 +53,13 @@ private:
     QLineEdit *m_name;
     QLineEdit *m_displayName;
     QLineEdit *m_vpName;
+    QLineEdit *m_airName;
     QComboBox *m_category;
+    QComboBox *m_supplyArea;
+    QSpinBox *m_airRegionId;
+    QPushButton *m_deleteAir;
+    QPushButton *m_newAir;
+    QPushButton *m_renameAir;
     QSpinBox *m_manpower;
     QDoubleSpinBox *m_supplies;
     QMap<QString, QSpinBox *> m_resources;

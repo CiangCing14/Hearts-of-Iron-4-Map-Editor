@@ -333,7 +333,7 @@ int main(int argc, char **argv)
         QFileInfo::exists(QDir(mapDir).filePath("map/provinces.bmp"))) {
         w.openMapFolder(mapDir, true);
     }
-    if (initialMode >= 0 && initialMode <= 9) w.setMapModeIndex(initialMode);
+    if (initialMode >= 0 && initialMode <= 12) w.setMapModeIndex(initialMode);
     if (initialDate.isValid()) w.applyDate(initialDate);
     w.show();
 

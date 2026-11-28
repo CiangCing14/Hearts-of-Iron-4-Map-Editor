@@ -152,6 +152,9 @@ void MapView::buildIdColors()
     m_idState.resize(n);
     m_idKind.resize(n);
     m_idCountry.resize(n);
+    QSet<int> navalRegionIds;
+    for (const StrategicRegion &r : m_map->regions)
+        if (m_map->regionIsNaval(r.id)) navalRegionIds.insert(r.id);
     for (int i = 0; i < n; ++i) {
         m_idColor[i] = qRgb(255, 0, 255);
         m_idState[i] = 0;
@@ -225,6 +228,33 @@ void MapView::buildIdColors()
         case MapMode::Buildings: {
             const int rid = m_map->provToRegion.value(d.id, 0);
             c = rid == 0 ? qRgb(105, 105, 105) : hashColor(rid * 131 + 7, 0.5, 0.95);
+            break;
+        }
+        case MapMode::SupplyArea: {
+            if (d.sea || d.lake) c = qRgb(28, 44, 72);
+            else {
+                const int sid = m_idState[d.id];
+                const int aid = sid > 0 ? m_map->supplyAreaOfState(sid) : 0;
+                c = aid == 0 ? qRgb(105, 105, 105) : hashColor(aid * 197 + 23, 0.52, 0.95);
+            }
+            break;
+        }
+        case MapMode::AirZone: {
+            if (d.sea || d.lake) c = qRgb(25, 38, 62);
+            else {
+                const int rid = m_map->provToRegion.value(d.id, 0);
+                c = (rid == 0 || navalRegionIds.contains(rid))
+                        ? qRgb(105, 105, 105) : hashColor(rid * 173 + 31, 0.48, 0.95);
+            }
+            break;
+        }
+        case MapMode::NavalZone: {
+            if (!d.sea && !d.lake) c = qRgb(35, 38, 42);
+            else {
+                const int rid = m_map->provToRegion.value(d.id, 0);
+                c = (rid == 0 || !navalRegionIds.contains(rid))
+                        ? qRgb(28, 44, 72) : hashColor(rid * 211 + 43, 0.52, 0.95);
+            }
             break;
         }
         case MapMode::Height:
@@ -470,6 +500,14 @@ void MapView::ensureRender()
                     };
                     if (sx + 1 < W && strong(idRow[sx + 1])) border = true;
                     if (!border && idNext && strong(idNext[sx])) border = true;
+                } else if (m_mode == MapMode::SupplyArea || m_mode == MapMode::AirZone ||
+                           m_mode == MapMode::NavalZone) {
+                    auto colOf = [this](uint32_t v) -> QRgb {
+                        return (v == 0xFFFFFFFFu || int(v) >= m_idColor.size()) ? qRgb(0, 0, 0)
+                                                                                : m_idColor[int(v)];
+                    };
+                    if (sx + 1 < W && colOf(idRow[sx + 1]) != colOf(id)) border = true;
+                    else if (idNext && colOf(idNext[sx]) != colOf(id)) border = true;
                 } else {
                     if (sx + 1 < W && idRow[sx + 1] != id) border = true;
                     else if (idNext && idNext[sx] != id) border = true;
@@ -678,6 +716,23 @@ void MapView::mousePressEvent(QMouseEvent *e)
         if (y >= 0 && y < m_map->height) {
             const int id = m_map->provinceAt(x, y);
             emit rightClicked(id, mapToGlobal(e->pos()));
+        }
+        return;
+    }
+    if (e->button() == Qt::LeftButton && m_eDown && m_tool == Select) {
+        const QPointF w = screenToWorld(e->pos());
+        const int x = wrapX(int(std::floor(w.x())));
+        const int y = int(std::floor(w.y()));
+        if (y >= 0 && y < m_map->height) {
+            const int id = m_map->provinceAt(x, y);
+            const ProvinceDef *d = m_map->def(id);
+            if (d && (d->sea || d->lake) && m_map->provToRegion.value(id, 0) > 0) {
+                setSelected(id);
+                m_map->removeTileFromStrategicRegions(id);
+                rebuildColors();
+                emit mapChanged();
+                emit toolMessage(QString("地块 %1 已移出海域（E+左键）").arg(id));
+            }
         }
         return;
     }
@@ -906,6 +961,10 @@ void MapView::keyPressEvent(QKeyEvent *e)
         m_qDown = true;
         return;
     }
+    if (e->key() == Qt::Key_E) {
+        m_eDown = true;
+        return;
+    }
     if (e->key() == Qt::Key_Space) {
         m_spaceDown = true;
         setCursor(Qt::OpenHandCursor);
@@ -927,6 +986,10 @@ void MapView::keyReleaseEvent(QKeyEvent *e)
 {
     if (e->key() == Qt::Key_Q) {
         m_qDown = false;
+        return;
+    }
+    if (e->key() == Qt::Key_E) {
+        m_eDown = false;
         return;
     }
     if (e->key() == Qt::Key_Space) {

@@ -47,9 +47,11 @@
 #include "mapview.h"
 #include "stateeditor.h"
 #include "buildingeditor.h"
+#include "seaeditor.h"
 
 static const char *kModeNames[] = {"地块颜色（原始）", "省份颜色（history/states）", "国家领土",
-                                   "地形", "高度图", "陆地 / 海洋", "大陆", "战略区", "建筑物", "铁路"};
+                                   "地形", "高度图", "陆地 / 海洋", "大陆", "战略区", "建筑物", "铁路",
+                                   "补给区域", "空域", "海域"};
 
 MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
 {
@@ -202,7 +204,7 @@ void MainWindow::buildMenus()
     QMenu *viewMenu = menuBar()->addMenu("视图(&V)");
     m_modeGroup = new QActionGroup(this);
     m_modeGroup->setExclusive(true);
-    for (int i = 0; i < 10; ++i) {
+    for (int i = 0; i < 13; ++i) {
         QAction *a = viewMenu->addAction(kModeNames[i]);
         a->setCheckable(true);
         a->setData(i);
@@ -320,7 +322,7 @@ void MainWindow::buildToolBar()
     tb->addSeparator();
     tb->addWidget(new QLabel(" 视图 "));
     m_modeCombo = new QComboBox;
-    for (int i = 0; i < 10; ++i) m_modeCombo->addItem(kModeNames[i]);
+    for (int i = 0; i < 13; ++i) m_modeCombo->addItem(kModeNames[i]);
     m_modeCombo->setMinimumWidth(150);
     tb->addWidget(m_modeCombo);
     connect(m_modeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
@@ -350,7 +352,30 @@ void MainWindow::buildSidePanel()
         m_view->setSelectedState(sid);
     });
 
-    // ---- page 2: buildings / railways / strategic regions ----
+    // ---- page 2: sea zones (strategic regions with naval terrain) ----
+    m_seaEditor = new SeaEditor(&m_map, this);
+    auto *seaScroll = new QScrollArea;
+    seaScroll->setWidgetResizable(true);
+    seaScroll->setFrameShape(QFrame::NoFrame);
+    seaScroll->setWidget(m_seaEditor);
+    m_tabs->addTab(seaScroll, "海域");
+    connect(m_seaEditor, &SeaEditor::mapEdited, this, [this] {
+        m_view->rebuildColors();
+        if (m_minimap) m_minimap->rebuild();
+        updateProvincePanel();
+        updateTitle();
+        commitEdit();
+    });
+    connect(m_seaEditor, &SeaEditor::statusMessage, this, [this](const QString &s) {
+        statusBar()->showMessage(s, 6000);
+    });
+    connect(m_seaEditor, &SeaEditor::locate, this, [this](int tile) {
+        if (!m_view || tile <= 0) return;
+        m_view->setSelected(tile);
+        m_view->centerOnProvince(tile);
+    });
+
+    // ---- page 3: buildings / railways / strategic regions ----
     m_buildingEditor = new BuildingEditor(&m_map, this);
     auto *bScroll = new QScrollArea;
     bScroll->setWidgetResizable(true);
@@ -375,7 +400,7 @@ void MainWindow::buildSidePanel()
     auto *modeBox = new QGroupBox("显示");
     auto *modeLay = new QVBoxLayout(modeBox);
     m_modeCombo2 = new QComboBox;
-    for (int i = 0; i < 10; ++i) m_modeCombo2->addItem(kModeNames[i]);
+    for (int i = 0; i < 13; ++i) m_modeCombo2->addItem(kModeNames[i]);
     modeLay->addWidget(m_modeCombo2);
     m_bordersChk = new QCheckBox("边界线");
     m_bordersChk->setChecked(true);
@@ -550,6 +575,8 @@ void MainWindow::updateCountryPanel()
     }
     if (m_buildingEditor && m_view)
         m_buildingEditor->setContext(m_view->selected(), m_view->selectedTiles());
+    if (m_seaEditor && m_view)
+        m_seaEditor->setContext(m_view->selected(), m_view->selectedTiles());
 }
 
 static QString guessHoi4Root();
@@ -753,6 +780,8 @@ void MainWindow::refreshAll()
     if (m_minimap) m_minimap->rebuild();
     if (m_stateEditor) m_stateEditor->refresh();
     if (m_buildingEditor) m_buildingEditor->refresh();
+    if (m_seaEditor && m_view)
+        m_seaEditor->setContext(m_view->selected(), m_view->selectedTiles());
     updateProvincePanel();
     updateCountryPanel();
     updateTitle();
@@ -863,7 +892,7 @@ void MainWindow::setTool(int tool)
 
 void MainWindow::setMode(int mode)
 {
-    if (mode < 0 || mode > 9) return;
+    if (mode < 0 || mode > 12) return;
     m_view->setMapMode(MapMode(mode));
     if (m_minimap) m_minimap->rebuild();
     if (m_modeCombo) {
@@ -1221,12 +1250,18 @@ void MainWindow::editStateOfTile()
         showToolMessage("请先选择一个地块。");
         return;
     }
+    const ProvinceDef *selDef = m_map.def(tile);
+    if (!selDef || selDef->sea || selDef->lake) {
+        showToolMessage("海洋地块不能新建或编辑省份。");
+        return;
+    }
     int sid = m_map.stateIdOf(tile);
     if (sid <= 0) {
         const auto ret = QMessageBox::question(this, "地块不属于省份",
                                               QString("地块 %1 当前不属于任何省份。\n是否新建一个省份并包含它？").arg(tile));
         if (ret != QMessageBox::Yes) return;
-        sid = m_map.createState(QVector<int>() << tile);
+        sid = createStateInteractive(QVector<int>() << tile);
+        if (sid <= 0) return;
         m_view->rebuildColors();
         if (m_minimap) m_minimap->rebuild();
         updateTitle();
@@ -1241,6 +1276,37 @@ void MainWindow::editStateOfTile()
     statusBar()->showMessage(QString("在右侧编辑省份 %1").arg(sid), 4000);
 }
 
+int MainWindow::createStateInteractive(const QVector<int> &tiles)
+{
+    if (tiles.isEmpty()) {
+        QMessageBox::warning(this, "新建省份失败", "请先选择陆地地块。");
+        return 0;
+    }
+    for (int t : tiles) {
+        const ProvinceDef *d = m_map.def(t);
+        if (!d || d->sea || d->lake) {
+            QMessageBox::warning(this, "新建省份失败", "选中的地块包含海洋地块。");
+            return 0;
+        }
+    }
+    int id = m_map.nextStateId();
+    QString name = "新省份";
+    if (!askIdAndName(this, "新建省份", "省份 ID：", id, "省份名称：", name, &id, &name))
+        return 0;
+    if (m_map.state(id)) {
+        QMessageBox::warning(this, "省份已存在", QString("省份 ID %1 已存在。").arg(id));
+        return 0;
+    }
+    const QString key = QString("STATE_%1").arg(id);
+    const int sid = m_map.createState(tiles, key, id);
+    if (sid <= 0) {
+        QMessageBox::warning(this, "新建省份失败", "无法创建省份，请检查地块是否有效。");
+        return 0;
+    }
+    if (!name.isEmpty()) m_map.setLocalisation(key, name);
+    return sid;
+}
+
 void MainWindow::newStateFromTile()
 {
     if (!m_map.loaded) return;
@@ -1249,7 +1315,19 @@ void MainWindow::newStateFromTile()
         return;
     }
     const QVector<int> tiles = selectedTilesForStateEdit();
-    const int sid = m_map.createState(tiles);
+    if (tiles.isEmpty()) {
+        QMessageBox::warning(this, "新建省份失败", "请先选择陆地地块。");
+        return;
+    }
+    for (int t : tiles) {
+        const ProvinceDef *d = m_map.def(t);
+        if (!d || d->sea || d->lake) {
+            QMessageBox::warning(this, "新建省份失败", "选中的地块包含海洋地块，不能在海洋上新建省份。");
+            return;
+        }
+    }
+    const int sid = createStateInteractive(tiles);
+    if (sid <= 0) return;
     m_view->clearMultiSelection();
     m_view->rebuildColors();
     if (m_minimap) m_minimap->rebuild();
@@ -1339,7 +1417,15 @@ void MainWindow::splitSelectedTilesToState()
             return;
         }
     }
-    const int sid = m_map.createState(tiles);
+    for (int t : tiles) {
+        const ProvinceDef *d = m_map.def(t);
+        if (!d || d->sea || d->lake) {
+            QMessageBox::warning(this, "拆分省份失败", "选中的地块包含海洋地块。");
+            return;
+        }
+    }
+    const int sid = createStateInteractive(tiles);
+    if (sid <= 0) return;
     m_view->clearMultiSelection();
     m_view->setSelectedState(sid);
     m_view->rebuildColors();
@@ -1468,6 +1554,10 @@ void MainWindow::showMapContextMenu(int tile, const QPoint &globalPos)
     const int sid = m_map.stateIdOf(tile);
     int target = m_stateEditor ? m_stateEditor->stateId() : -1;
     if (target <= 0) target = sid;
+    const ProvinceDef *ctxDef = m_map.def(tile);
+    const bool contextSea = ctxDef && (ctxDef->sea || ctxDef->lake);
+    int seaFillZone = contextSea ? m_map.provToRegion.value(tile, 0) : 0;
+    if (contextSea && seaFillZone <= 0 && m_seaEditor) seaFillZone = m_seaEditor->zoneId();
 
     QMenu menu(this);
     QAction *fillAct = menu.addAction(target > 0
@@ -1475,9 +1565,10 @@ void MainWindow::showMapContextMenu(int tile, const QPoint &globalPos)
                                                 .arg(target)
                                                 .arg(m_map.stateName(target))
                                           : QString("自动填充相邻的所有空省份（需先选中省份）"));
-    fillAct->setEnabled(target > 0);
+    fillAct->setEnabled(target > 0 && !contextSea);
     menu.addSeparator();
     QAction *newCountryAct = menu.addAction("新建国家…");
+    newCountryAct->setEnabled(!contextSea);
     QAction *randBuildAct = menu.addAction("为此省份生成随机的 3D 建筑物模型座标");
     randBuildAct->setEnabled(sid > 0);
     menu.addSeparator();
@@ -1488,22 +1579,33 @@ void MainWindow::showMapContextMenu(int tile, const QPoint &globalPos)
     coreAct->setEnabled(sid > 0);
     ctrlAct->setEnabled(sid > 0);
     menu.addSeparator();
+    QAction *setSeaAct = menu.addAction("根据海域ID设定此地块所属海域…");
+    setSeaAct->setEnabled(contextSea);
+    QAction *newSeaAct = menu.addAction("新建海域（使用此海洋地块）…");
+    newSeaAct->setEnabled(contextSea);
+    QAction *fillSeaAct = menu.addAction(seaFillZone > 0
+                                             ? QString("自动填充相邻空海域（并入海域 %1）").arg(seaFillZone)
+                                             : QString("自动填充相邻空海域（需先选定海域）"));
+    fillSeaAct->setEnabled(contextSea && seaFillZone > 0);
+    menu.addSeparator();
     QAction *removeAct = menu.addAction(sid > 0 ? QString("将地块移出此省份（%1）").arg(sid)
                                                 : QString("将地块移出此省份"));
     removeAct->setEnabled(sid > 0);
     QAction *assignStateAct = menu.addAction("规定此地块归某省份…");
+    assignStateAct->setEnabled(!contextSea);
     QAction *sourceAct = menu.addAction("编辑此省份源代码…");
     QAction *deleteStateAct = menu.addAction("删除此省份…");
     sourceAct->setEnabled(sid > 0);
     deleteStateAct->setEnabled(sid > 0);
     QAction *newAct = menu.addAction(tiles.size() > 1 ? QString("在此地块新建省份（含 %1 个选中地块）").arg(tiles.size())
                                                       : QString("在此地块新建省份"));
+    newAct->setEnabled(!contextSea);
     QAction *addAct = menu.addAction(target > 0
                                          ? QString("将地块加入选中的省份（%1 — %2）")
                                                .arg(target)
                                                .arg(m_map.stateName(target))
                                          : QString("将地块加入选中的省份"));
-    addAct->setEnabled(target > 0 && target != sid);
+    addAct->setEnabled(!contextSea && target > 0 && target != sid);
 
     QAction *chosen = menu.exec(globalPos);
     if (!chosen) return;
@@ -1515,9 +1617,24 @@ void MainWindow::showMapContextMenu(int tile, const QPoint &globalPos)
             m_stateEditor->setTile(tile);
             m_stateEditor->refresh();
         }
+        if (m_seaEditor && m_view)
+            m_seaEditor->setContext(tile, m_view->selectedTiles());
         updateProvincePanel();
         updateTitle();
     };
+
+    if (chosen == fillSeaAct) {
+        if (!contextSea || seaFillZone <= 0) return;
+        QApplication::setOverrideCursor(Qt::WaitCursor);
+        const int n = m_map.fillAdjacentEmptySeaTiles(seaFillZone);
+        QApplication::restoreOverrideCursor();
+        refreshAll();
+        if (m_tabs) m_tabs->setCurrentIndex(1);
+        statusBar()->showMessage(n > 0
+                                     ? QString("已把 %1 个相邻空海洋地块并入海域 %2").arg(n).arg(seaFillZone)
+                                     : QString("没有可并入海域 %1 的相邻空海洋地块").arg(seaFillZone), 6000);
+        return;
+    }
 
     if (chosen == fillAct) {
         QApplication::setOverrideCursor(Qt::WaitCursor);
@@ -1539,7 +1656,54 @@ void MainWindow::showMapContextMenu(int tile, const QPoint &globalPos)
         return;
     }
 
+    if (chosen == setSeaAct) {
+        if (!contextSea) return;
+        bool ok = false;
+        const int id = QInputDialog::getInt(this, "设定地块所属海域", "海域 ID：",
+                                            m_map.provToRegion.value(tile, 1),
+                                            1, 99999, 1, &ok);
+        if (!ok) return;
+        const StrategicRegion *r = m_map.region(id);
+        if (!r || (!r->naval && !m_map.regionIsNaval(id))) {
+            QMessageBox::warning(this, "海域不存在", QString("找不到海域 %1，或该 ID 不是海域。").arg(id));
+            return;
+        }
+        if (!m_map.assignTileToStrategicRegion(tile, id)) {
+            QMessageBox::warning(this, "设定失败", "无法把该地块加入指定海域。");
+            return;
+        }
+        refreshAll();
+        if (m_tabs) m_tabs->setCurrentIndex(1);
+        if (m_seaEditor) m_seaEditor->setContext(tile, m_view->selectedTiles());
+        statusBar()->showMessage(QString("已把地块 %1 设定为海域 %2").arg(tile).arg(id), 6000);
+        return;
+    }
+
+    if (chosen == newSeaAct) {
+        if (!contextSea) return;
+        int id = m_map.nextStrategicRegionId();
+        QString name = "新海域";
+        if (!askIdAndName(this, "新建海域", "海域 ID：", id, "海域名称：", name, &id, &name))
+            return;
+        if (m_map.region(id)) {
+            QMessageBox::warning(this, "海域已存在", QString("海域 ID %1 已存在。").arg(id));
+            return;
+        }
+        QString err;
+        const int created = m_map.createSeaZone(tile, id, name, &err);
+        if (created <= 0) {
+            QMessageBox::critical(this, "新建海域失败", err);
+            return;
+        }
+        refreshAll();
+        if (m_tabs) m_tabs->setCurrentIndex(1);
+        if (m_seaEditor) m_seaEditor->setContext(tile, m_view->selectedTiles());
+        statusBar()->showMessage(QString("已新建海域 %1，并加入地块 %2").arg(id).arg(tile), 6000);
+        return;
+    }
+
     if (chosen == assignStateAct) {
+        if (contextSea) return;
         bool ok = false;
         const int targetId = QInputDialog::getInt(this, "规定此地块归某省份",
                                                   "省份 ID：", target > 0 ? target : sid,
@@ -1559,6 +1723,10 @@ void MainWindow::showMapContextMenu(int tile, const QPoint &globalPos)
     }
 
     if (chosen == newCountryAct) {
+        if (contextSea) {
+            QMessageBox::warning(this, "不能新建国家", "海洋地块不能作为新建国家的依据。");
+            return;
+        }
         QString tag;
         uint32_t color = 0;
         if (!askNewCountry(this, &m_map, &tag, &color)) return;
@@ -1628,7 +1796,9 @@ void MainWindow::showMapContextMenu(int tile, const QPoint &globalPos)
         m_map.removeTilesFromStates(tiles);
         statusBar()->showMessage(QString("已从省份中移出 %1 个地块").arg(tiles.size()), 5000);
     } else if (chosen == newAct) {
-        const int id = m_map.createState(tiles);
+        if (contextSea) return;
+        const int id = createStateInteractive(tiles);
+        if (id <= 0) return;
         m_view->setSelectedState(id);
         if (m_stateEditor) {
             m_stateEditor->setTile(tile);

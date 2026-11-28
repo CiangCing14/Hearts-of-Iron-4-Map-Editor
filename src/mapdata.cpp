@@ -578,10 +578,12 @@ MapSnapshot MapData::snapshot() const
     s.buildings = buildings;
     s.railways = railways;
     s.regions = regions;
+    s.supplyAreas = supplyAreas;
     s.localisation = localisation;
     s.locEdits = locEdits;
     s.stateSourceOverrides = stateSourceOverrides;
     s.deletedStateFiles = deletedStateFiles;
+    s.deletedSeaZoneFiles = deletedSeaZoneFiles;
     s.tileBuildingLimits = tileBuildingLimits;
     return s;
 }
@@ -593,17 +595,27 @@ void MapData::restoreSnapshot(const MapSnapshot &s)
     buildings = s.buildings;
     railways = s.railways;
     regions = s.regions;
+    supplyAreas = s.supplyAreas;
+    stateSupplyArea.clear();
+    for (const SupplyArea &a : supplyAreas)
+        for (int sid : a.states) stateSupplyArea.insert(sid, a.id);
     localisation = s.localisation;
     locEdits = s.locEdits;
     stateSourceOverrides = s.stateSourceOverrides;
     deletedStateFiles = s.deletedStateFiles;
+    deletedSeaZoneFiles = s.deletedSeaZoneFiles;
     tileBuildingLimits = s.tileBuildingLimits;
+    provToRegion.clear();
+    for (const StrategicRegion &r : regions)
+        for (int p : r.provinces) provToRegion.insert(p, r.id);
     rebuildStateIndex();
     countryIndex.clear();
     for (int i = 0; i < countries.size(); ++i) countryIndex.insert(countries[i].tag, i + 1);
     dirty = true;
     buildingsDirty = true;
     railwaysDirty = true;
+    regionsDirty = true;
+    supplyAreasDirty = true;
 }
 
 void MapData::undo()
@@ -909,6 +921,9 @@ bool MapData::load(const QString &mapFolder, QString *err)
                             int p = v.toInt(&ok);
                             if (ok) r.provinces << p;
                         }
+                    } else if (f == "naval_terrain") {
+                        r.navalTerrain = cw.next();
+                        r.naval = !r.navalTerrain.isEmpty();
                     } else {
                         cw.skipBlock();
                     }
@@ -918,6 +933,48 @@ bool MapData::load(const QString &mapFolder, QString *err)
                     r.file = sr.filePath(fn);
                     regions << r;
                     for (int pv : r.provinces) provToRegion.insert(pv, r.id);
+                }
+            }
+        }
+    }
+
+    // ---- supply areas (map/supplyareas/*.txt) ----
+    supplyAreas.clear();
+    stateSupplyArea.clear();
+    const QDir saDir(QDir(sourceDir).filePath("supplyareas"));
+    if (saDir.exists()) {
+        const QStringList files = saDir.entryList(QStringList() << "*.txt", QDir::Files, QDir::Name);
+        for (const QString &fn : files) {
+            const QString text = readTextFile(saDir.filePath(fn));
+            if (text.isEmpty()) continue;
+            Cw cw{tokenize(text)};
+            while (!cw.eof()) {
+                const QString k = cw.next();
+                if (k != "supply_area") continue;
+                if (!cw.eat("=") || cw.peek() != "{") continue;
+                cw.next();
+                SupplyArea a;
+                while (!cw.eof() && cw.peek() != "}") {
+                    const QString f = cw.next();
+                    if (f == "}") break;
+                    if (!cw.eat("=")) { cw.skipBlock(); continue; }
+                    if (f == "id") a.id = toInt(cw.next());
+                    else if (f == "name") a.name = cw.next();
+                    else if (f == "value") a.value = toInt(cw.next());
+                    else if (f == "states") {
+                        const QStringList sv = cw.readValues();
+                        for (const QString &v : sv) {
+                            bool ok = false;
+                            const int sid = v.toInt(&ok);
+                            if (ok) a.states << sid;
+                        }
+                    } else cw.skipBlock();
+                }
+                cw.eat("}");
+                if (a.id != 0) {
+                    a.file = saDir.filePath(fn);
+                    supplyAreas << a;
+                    for (int sid : a.states) stateSupplyArea.insert(sid, a.id);
                 }
             }
         }
@@ -1064,8 +1121,9 @@ bool MapData::saveTo(const QString &targetDir, bool copySource, QString *err)
     const bool wroteB = !buildingsDirty || writeBuildings(err);
     const bool wroteR = wroteB && (!railwaysDirty || writeRailways(err));
     const bool wroteS = wroteR && (!regionsDirty || saveStrategicRegions(err));
+    const bool wroteSA = wroteS && (!supplyAreasDirty || saveSupplyAreas(err));
     writeBaseDir.clear();
-    if (!wroteB || !wroteR || !wroteS) return false;
+    if (!wroteB || !wroteR || !wroteS || !wroteSA) return false;
 
     if (target != sourceDir) {
         for (const QString &fn : {"buildings.txt", "railways.txt"}) {
@@ -1079,6 +1137,11 @@ bool MapData::saveTo(const QString &targetDir, bool copySource, QString *err)
         if (QFileInfo::exists(QDir(sourceDir).filePath("strategicregions"))) {
             copyTree(QDir(sourceDir).filePath("strategicregions"),
                      QDir(target).filePath("strategicregions"), nullptr);
+        }
+        if (QFileInfo::exists(QDir(sourceDir).filePath("supplyareas")) &&
+            !QFileInfo::exists(QDir(target).filePath("supplyareas"))) {
+            copyTree(QDir(sourceDir).filePath("supplyareas"),
+                     QDir(target).filePath("supplyareas"), nullptr);
         }
     }
 
@@ -2004,6 +2067,75 @@ int MapData::fillAdjacentEmptyTiles(int stateId)
     return tiles.size();
 }
 
+int MapData::fillAdjacentEmptySeaTiles(int zoneId)
+{
+    StrategicRegion *target = region(zoneId);
+    if (!target || !regionIsNaval(zoneId) || width <= 0 || height <= 0) return 0;
+    int maxId = 0;
+    for (auto it = defs.constBegin(); it != defs.constEnd(); ++it)
+        maxId = std::max(maxId, it.key());
+    if (maxId <= 0) return 0;
+    QVector<char> sea(maxId + 1, 0);
+    QVector<int> zoneAt(maxId + 1, 0);
+    for (auto it = defs.constBegin(); it != defs.constEnd(); ++it) {
+        if (it.value().sea) sea[it.key()] = 1;
+        zoneAt[it.key()] = provToRegion.value(it.key(), 0);
+    }
+    for (int p : target->provinces)
+        if (p >= 0 && p <= maxId) zoneAt[p] = zoneId;
+
+    const size_t n = size_t(width) * size_t(height);
+    std::vector<unsigned char> seen(n, 0);
+    std::vector<uint32_t> queue;
+    queue.reserve(1 << 20);
+    auto pushIfEmpty = [&](size_t p) {
+        const uint32_t id = idAt[p];
+        const int i = int(id);
+        if (i <= 0 || i > maxId || !sea[i] || zoneAt[i] != 0 || seen[p]) return;
+        seen[p] = 1;
+        queue.push_back(uint32_t(p));
+    };
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const size_t p = size_t(y) * size_t(width) + size_t(x);
+            const int id = int(idAt[p]);
+            if (id <= 0 || id > maxId || !sea[id] || zoneAt[id] != zoneId) continue;
+            const int xl = (x + width - 1) % width, xr = (x + 1) % width;
+            pushIfEmpty(size_t(y) * width + xl);
+            pushIfEmpty(size_t(y) * width + xr);
+            if (y > 0) pushIfEmpty(size_t(y - 1) * width + x);
+            if (y + 1 < height) pushIfEmpty(size_t(y + 1) * width + x);
+        }
+    }
+
+    QSet<int> added;
+    size_t head = 0;
+    while (head < queue.size()) {
+        const uint32_t p = queue[head++];
+        const int x = int(p % uint32_t(width));
+        const int y = int(p / uint32_t(width));
+        const int id = int(idAt[p]);
+        if (id <= 0 || id > maxId || !sea[id] || zoneAt[id] != 0) continue;
+        added.insert(id);
+        const int xl = (x + width - 1) % width, xr = (x + 1) % width;
+        pushIfEmpty(size_t(y) * width + xl);
+        pushIfEmpty(size_t(y) * width + xr);
+        if (y > 0) pushIfEmpty(size_t(y - 1) * width + x);
+        if (y + 1 < height) pushIfEmpty(size_t(y + 1) * width + x);
+    }
+    if (added.isEmpty()) return 0;
+    QVector<int> tiles;
+    for (int t : added) tiles << t;
+    std::sort(tiles.begin(), tiles.end());
+    for (int t : tiles) {
+        if (!target->provinces.contains(t)) target->provinces << t;
+        provToRegion[t] = zoneId;
+    }
+    regionsDirty = true;
+    dirty = true;
+    return tiles.size();
+}
+
 bool MapData::removeTilesFromStates(const QVector<int> &tiles)
 {
     bool any = false;
@@ -2027,6 +2159,10 @@ bool MapData::assignTilesToState(const QVector<int> &tiles, int stateId)
 {
     StateDef *target = state(stateId);
     if (!target) return false;
+    for (int t : tiles) {
+        const ProvinceDef *d = def(t);
+        if (!d || d->sea || d->lake) return false;   // states are land-only
+    }
     for (StateDef &s : states) {
         bool changed = false;
         for (int t : tiles) {
@@ -2424,9 +2560,288 @@ bool MapData::assignStateToStrategicRegion(int stateId, int regionId)
     return true;
 }
 
+StrategicRegion *MapData::region(int regionId)
+{
+    for (StrategicRegion &r : regions) if (r.id == regionId) return &r;
+    return nullptr;
+}
+
+const StrategicRegion *MapData::region(int regionId) const
+{
+    for (const StrategicRegion &r : regions) if (r.id == regionId) return &r;
+    return nullptr;
+}
+
+int MapData::createSeaZone(int tileId, int requestedId, const QString &displayName, QString *err)
+{
+    const ProvinceDef *d = def(tileId);
+    if (!d || (!d->sea && !d->lake)) {
+        if (err) *err = "只能在海洋地块上创建海域。";
+        return 0;
+    }
+    int id = requestedId > 0 ? requestedId : nextStrategicRegionId();
+    if (region(id)) {
+        if (err) *err = QString("海域 ID %1 已存在。").arg(id);
+        return 0;
+    }
+    StrategicRegion r;
+    r.id = id;
+    r.name = QString("STRATEGICREGION_%1").arg(id);
+    r.navalTerrain = "water_shallow_sea";
+    r.naval = true;
+    r.isNew = true;
+    r.provinces << tileId;
+    regions << r;
+    if (!assignTileToStrategicRegion(tileId, id)) {
+        regions.removeLast();
+        if (err) *err = "无法把地块加入新海域。";
+        return 0;
+    }
+    QString key = r.name;
+    QString locErr;
+    setLocalisation(key, displayName.trimmed().isEmpty()
+                            ? QString("新海域 %1").arg(id) : displayName.trimmed(), &locErr);
+    regionsDirty = true;
+    dirty = true;
+    return id;
+}
+
+bool MapData::deleteSeaZone(int zoneId, QString *err)
+{
+    int idx = -1;
+    for (int i = 0; i < regions.size(); ++i)
+        if (regions[i].id == zoneId) { idx = i; break; }
+    if (idx < 0) {
+        if (err) *err = QString("找不到海域 %1").arg(zoneId);
+        return false;
+    }
+    const StrategicRegion &r = regions[idx];
+    if (!r.naval && !regionIsNaval(zoneId)) {
+        if (err) *err = QString("%1 不是海域").arg(zoneId);
+        return false;
+    }
+    deletedSeaZoneFiles.insert(zoneId, r.file.isEmpty()
+        ? QString("strategicregions/%1-New%2Zone.txt")
+              .arg(r.id).arg(r.navalTerrain.isEmpty() ? "Air" : "Sea")
+        : r.file);
+    for (int p : r.provinces) provToRegion.remove(p);
+    regions.removeAt(idx);
+    regionsDirty = true;
+    dirty = true;
+    return true;
+}
+
+bool MapData::deleteAirZone(int zoneId, QString *err)
+{
+    int idx = -1;
+    for (int i = 0; i < regions.size(); ++i)
+        if (regions[i].id == zoneId) { idx = i; break; }
+    if (idx < 0) {
+        if (err) *err = QString("找不到空域 %1").arg(zoneId);
+        return false;
+    }
+    const StrategicRegion &r = regions[idx];
+    if (r.naval || regionIsNaval(zoneId)) {
+        if (err) *err = QString("%1 是海域，不是空域").arg(zoneId);
+        return false;
+    }
+    deletedSeaZoneFiles.insert(zoneId, r.file.isEmpty()
+        ? QString("strategicregions/%1-New%2Zone.txt")
+              .arg(r.id).arg(r.navalTerrain.isEmpty() ? "Air" : "Sea")
+        : r.file);
+    for (int p : r.provinces) provToRegion.remove(p);
+    regions.removeAt(idx);
+    regionsDirty = true;
+    dirty = true;
+    return true;
+}
+
+int MapData::createAirZone(int tileId, int requestedId, const QString &displayName, QString *err)
+{
+    const ProvinceDef *d = def(tileId);
+    if (!d || d->sea || d->lake) {
+        if (err) *err = "只能在陆地地块上创建空域。";
+        return 0;
+    }
+    int id = requestedId > 0 ? requestedId : nextStrategicRegionId();
+    if (region(id)) {
+        if (err) *err = QString("空域 ID %1 已存在。").arg(id);
+        return 0;
+    }
+    StrategicRegion r;
+    r.id = id;
+    r.name = QString("STRATEGICREGION_%1").arg(id);
+    r.naval = false;
+    r.isNew = true;
+    r.provinces << tileId;
+    regions << r;
+    if (!assignTileToStrategicRegion(tileId, id)) {
+        regions.removeLast();
+        if (err) *err = "无法把地块加入新空域。";
+        return 0;
+    }
+    QString locErr;
+    setLocalisation(r.name, displayName.trimmed().isEmpty()
+                               ? QString("新空域 %1").arg(id) : displayName.trimmed(), &locErr);
+    regionsDirty = true;
+    dirty = true;
+    return id;
+}
+
+bool MapData::removeTileFromStrategicRegions(int tileId)
+{
+    bool found = false;
+    for (StrategicRegion &r : regions) {
+        if (r.provinces.removeAll(tileId) > 0) found = true;
+    }
+    provToRegion.remove(tileId);
+    if (found) {
+        regionsDirty = true;
+        dirty = true;
+    }
+    return found;
+}
+
+bool MapData::assignTileToStrategicRegion(int tileId, int regionId)
+{
+    if (tileId <= 0) return false;
+    StrategicRegion *target = nullptr;
+    for (StrategicRegion &r : regions) if (r.id == regionId) { target = &r; break; }
+    if (!target) return false;
+    for (StrategicRegion &r : regions) r.provinces.removeAll(tileId);
+    if (!target->provinces.contains(tileId)) target->provinces << tileId;
+    provToRegion[tileId] = regionId;
+    regionsDirty = true;
+    dirty = true;
+    return true;
+}
+
+bool MapData::regionIsNaval(int regionId) const
+{
+    for (const StrategicRegion &r : regions) {
+        if (r.id != regionId) continue;
+        if (r.naval) return true;
+        if (r.provinces.isEmpty()) return false;
+        int sea = 0, land = 0;
+        for (int p : r.provinces) {
+            const ProvinceDef *d = def(p);
+            if (!d) continue;
+            if (d->sea || d->lake) ++sea;
+            else ++land;
+        }
+        return sea > land;
+    }
+    return false;
+}
+
+int MapData::supplyAreaOfState(int stateId) const
+{
+    const int assigned = stateSupplyArea.value(stateId, 0);
+    if (assigned > 0) return assigned;
+    // Vanilla after 1.11 ships only a single legacy supply area.  Treat states
+    // without an explicit entry as belonging to it so the editor shows a real
+    // area instead of an empty combo box.
+    if (supplyAreas.size() == 1) return supplyAreas.first().id;
+    return 0;
+}
+
+bool MapData::assignStateToSupplyArea(int stateId, int areaId)
+{
+    if (stateId <= 0) return false;
+    if (areaId != 0) {
+        bool found = false;
+        for (const SupplyArea &a : supplyAreas) if (a.id == areaId) { found = true; break; }
+        if (!found) return false;
+    }
+    for (SupplyArea &a : supplyAreas) a.states.removeAll(stateId);
+    for (SupplyArea &a : supplyAreas) {
+        if (a.id == areaId) {
+            a.states << stateId;
+            std::sort(a.states.begin(), a.states.end());
+            break;
+        }
+    }
+    stateSupplyArea.clear();
+    for (const SupplyArea &a : supplyAreas)
+        for (int sid : a.states) stateSupplyArea.insert(sid, a.id);
+    supplyAreasDirty = true;
+    dirty = true;
+    return true;
+}
+
+bool MapData::saveSupplyAreas(QString *err)
+{
+    for (const SupplyArea &a : supplyAreas) {
+        if (a.file.isEmpty() || !QFileInfo::exists(a.file)) continue;
+        QString targetFile = a.file;
+        if (!writeBaseDir.isEmpty()) {
+            const QString rel = QDir(sourceDir).relativeFilePath(a.file);
+            targetFile = QDir(writeBaseDir).filePath(rel);
+            QDir().mkpath(QFileInfo(targetFile).absolutePath());
+            if (!QFileInfo::exists(targetFile) && !QFile::copy(a.file, targetFile)) continue;
+        }
+        QFile f(targetFile);
+        if (!f.open(QIODevice::ReadOnly)) {
+            if (err) *err = f.errorString();
+            return false;
+        }
+        QString text = QString::fromUtf8(f.readAll());
+        f.close();
+        QStringList ids;
+        for (int sid : a.states) ids << QString::number(sid);
+        const QString repl = "states={\n\t\t" + ids.join(' ') + " \n\t}";
+        QRegularExpression re("states\\s*=\\s*\\{[^}]*\\}");
+        const auto m = re.match(text);
+        if (!m.hasMatch()) continue;
+        text.replace(m.capturedStart(), m.capturedLength(), repl);
+        backupFile(targetFile);
+        QSaveFile out(targetFile);
+        if (!out.open(QIODevice::WriteOnly)) {
+            if (err) *err = QString("无法写入 %1").arg(targetFile);
+            return false;
+        }
+        out.write(text.toUtf8());
+        if (!out.commit()) {
+            if (err) *err = QString("保存失败: %1").arg(targetFile);
+            return false;
+        }
+    }
+    supplyAreasDirty = false;
+    return true;
+}
+
 bool MapData::saveStrategicRegions(QString *err)
 {
     for (const StrategicRegion &r : regions) {
+        if (r.isNew) {
+            if (writeBaseDir.isEmpty()) {
+                if (err) *err = "新建海域需要保存到项目目录";
+                return false;
+            }
+            const QString dir = QDir(writeBaseDir).filePath("strategicregions");
+            QDir().mkpath(dir);
+            QStringList ids;
+            for (int p : r.provinces) ids << QString::number(p);
+            QString text = QString("strategic_region={\n\tid=%1\n\tname=\"%2\"\n")
+                               .arg(r.id).arg(r.name);
+            if (!r.navalTerrain.isEmpty())
+                text += QString("\tnaval_terrain=%1\n").arg(r.navalTerrain);
+            text += QString("\tprovinces={\n\t\t%3 \n\t}\n}\n").arg(ids.join(' '));
+            const QString targetFile = QDir(dir).filePath(
+                QString("%1-New%2Zone.txt").arg(r.id).arg(r.navalTerrain.isEmpty() ? "Air" : "Sea"));
+            backupFile(targetFile);
+            QSaveFile out(targetFile);
+            if (!out.open(QIODevice::WriteOnly)) {
+                if (err) *err = out.errorString();
+                return false;
+            }
+            out.write(text.toUtf8());
+            if (!out.commit()) {
+                if (err) *err = out.errorString();
+                return false;
+            }
+            continue;
+        }
         if (r.file.isEmpty() || !QFileInfo::exists(r.file)) continue;
         QString targetFile = r.file;
         if (!writeBaseDir.isEmpty()) {
@@ -2444,6 +2859,20 @@ bool MapData::saveStrategicRegions(QString *err)
         f.close();
         QStringList ids;
         for (int p : r.provinces) ids << QString::number(p);
+        if (!r.name.isEmpty()) {
+            QRegularExpression nre("\\bname\\s*=\\s*(?:\"[^\"]*\"|[A-Za-z0-9_.-]+)");
+            text.replace(nre, "name=\"" + r.name + "\"");
+        }
+        if (!r.navalTerrain.isEmpty()) {
+            QRegularExpression tre("\\bnaval_terrain\\s*=\\s*[A-Za-z0-9_]+");
+            if (text.contains(tre))
+                text.replace(tre, "naval_terrain=" + r.navalTerrain);
+            else {
+                const int close = text.lastIndexOf('}');
+                if (close >= 0)
+                    text.insert(close, QString("\tnaval_terrain=%1\n").arg(r.navalTerrain));
+            }
+        }
         const QString repl = "provinces={\n\t\t" + ids.join(' ') + " \n\t}";
         QRegularExpression re("provinces\\s*=\\s*\\{[^}]*\\}");
         const auto m = re.match(text);
@@ -2460,6 +2889,25 @@ bool MapData::saveStrategicRegions(QString *err)
             if (err) *err = out.errorString();
             return false;
         }
+    }
+    if (!deletedSeaZoneFiles.isEmpty()) {
+        if (writeBaseDir.isEmpty()) {
+            if (err) *err = "删除海域需要保存到项目目录";
+            return false;
+        }
+        for (auto it = deletedSeaZoneFiles.constBegin(); it != deletedSeaZoneFiles.constEnd(); ++it) {
+            QString targetFile;
+            if (QFileInfo(it.value()).isAbsolute()) {
+                const QString rel = QDir(sourceDir).relativeFilePath(it.value());
+                targetFile = QDir(writeBaseDir).filePath(rel);
+            } else {
+                targetFile = QDir(writeBaseDir).filePath(it.value());
+            }
+            if (QFileInfo(targetFile).absolutePath() == QDir(sourceDir).absolutePath())
+                continue;
+            QFile::remove(targetFile);
+        }
+        deletedSeaZoneFiles.clear();
     }
     regionsDirty = false;
     return true;
@@ -2661,8 +3109,28 @@ bool MapData::statesDirty() const
     return false;
 }
 
-int MapData::createState(const QVector<int> &tiles, const QString &nameKey)
+int MapData::nextStateId() const
 {
+    int id = 1;
+    for (const StateDef &s : states) id = std::max(id, s.id + 1);
+    return id;
+}
+
+int MapData::nextStrategicRegionId() const
+{
+    int id = 1;
+    for (const StrategicRegion &r : regions) id = std::max(id, r.id + 1);
+    return id;
+}
+
+int MapData::createState(const QVector<int> &tiles, const QString &nameKey, int requestedId)
+{
+    if (tiles.isEmpty()) return 0;
+    for (int t : tiles) {
+        const ProvinceDef *d = def(t);
+        if (!d || d->sea || d->lake) return 0;   // never create states on water
+    }
+    if (requestedId > 0 && state(requestedId)) return 0;
     // A tile can only belong to one state: take it away from its old owner.
     for (StateDef &s : states) {
         bool changed = false;
@@ -2674,8 +3142,7 @@ int MapData::createState(const QVector<int> &tiles, const QString &nameKey)
             dirty = true;
         }
     }
-    int id = 1;
-    for (const StateDef &s : states) id = qMax(id, s.id + 1);
+    int id = requestedId > 0 ? requestedId : nextStateId();
     StateDef st;
     st.id = id;
     st.name = nameKey.isEmpty() ? QString("STATE_%1").arg(id) : nameKey;
@@ -3174,6 +3641,11 @@ bool MapData::saveProject(const QString &rootDir, QString *err)
         if (!copyTree(QDir(sourceDir).filePath("strategicregions"),
                       QDir(mapOut).filePath("strategicregions"), err)) return false;
     }
+    if (QFileInfo::exists(QDir(sourceDir).filePath("supplyareas")) &&
+               !QFileInfo::exists(QDir(mapOut).filePath("supplyareas"))) {
+        if (!copyTree(QDir(sourceDir).filePath("supplyareas"),
+                      QDir(mapOut).filePath("supplyareas"), err)) return false;
+    }
 
     QSaveFile bf(QDir(mapOut).filePath("buildings.txt"));
     if (bf.open(QIODevice::WriteOnly)) {
@@ -3205,8 +3677,9 @@ bool MapData::saveProject(const QString &rootDir, QString *err)
 
     writeBaseDir = mapOut;
     const bool regionsOk = !regionsDirty || saveStrategicRegions(err);
+    const bool supplyOk = regionsOk && (!supplyAreasDirty || saveSupplyAreas(err));
     writeBaseDir.clear();
-    if (!regionsOk) return false;
+    if (!regionsOk || !supplyOk) return false;
 
     if (!saveStatesTo(root.filePath("history/states"), err)) return false;
     for (const QString &fn : deletedStateFiles)

@@ -17,6 +17,9 @@ class QTableView;
 class QListWidget;
 class QTableWidget;
 
+bool askIdAndName(QWidget *parent, const QString &title, const QString &idLabel, int defaultId,
+                  const QString &nameLabel, const QString &defaultName, int *id, QString *name);
+
 // ---------------------------------------------------------------------------
 class ProvincePropertiesDialog : public QDialog
 {

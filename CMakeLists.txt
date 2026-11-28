@@ -17,6 +17,7 @@ add_executable(hoi4-map-editor
     src/buildingsgen.cpp
     src/stateeditor.cpp
     src/buildingeditor.cpp
+    src/seaeditor.cpp
     src/mainwindow.cpp
 )
 
