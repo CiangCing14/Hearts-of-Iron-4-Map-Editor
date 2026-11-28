@@ -64,6 +64,7 @@ private:
     void openManager();
     void openValidator();
     void openStateManager();
+    void chooseDefaultGameDir(bool firstRun);
     void deleteStateById(int stateId);
     void editStateSource(int stateId);
     void editStateOfTile();
@@ -120,6 +121,7 @@ private:
     QVector<QAction *> m_toolActions;
 
     QString m_lastDir;
+    QString m_gameDir;
     int m_terrainIndex = 0;
     QVector<MapSnapshot> m_history;
     QVector<MapSnapshot> m_future;

@@ -32,6 +32,7 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSettings>
+#include <QTimer>
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStatusBar>
@@ -63,6 +64,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
 
     QSettings s("HOI4MapEditor", "MapEditor");
     m_lastDir = s.value("lastDir").toString();
+    m_gameDir = s.value("gameDir").toString();
     restoreGeometry(s.value("geometry").toByteArray());
 
     setTool(MapView::Select);
@@ -75,6 +77,11 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent)
     updateUndoActions();
     updateProvincePanel();
     updateTitle();
+
+    const bool needGameDir = m_gameDir.isEmpty() && !s.value("firstRunDone", false).toBool();
+    QTimer::singleShot(0, this, [this, needGameDir] {
+        if (needGameDir) chooseDefaultGameDir(true);
+    });
 
     connect(m_view, &MapView::hoverChanged, this, [this](int id) {
         if (id < 0) {
@@ -148,6 +155,7 @@ void MainWindow::buildMenus()
     QMenu *fileMenu = menuBar()->addMenu("文件(&F)");
     QAction *openAct = fileMenu->addAction("打开地图目录…", this, &MainWindow::openMapDialog);
     fileMenu->addAction("导入工作副本（复制游戏 / mod 文件）…", this, &MainWindow::importWorkingCopy);
+    fileMenu->addAction("设置默认钢铁雄心 IV 游戏目录…", this, [this] { chooseDefaultGameDir(false); });
     openAct->setShortcut(QKeySequence::Open);
     m_saveAct = fileMenu->addAction("保存", this, &MainWindow::saveMap);
     m_saveAct->setShortcut(QKeySequence::Save);
@@ -544,6 +552,8 @@ void MainWindow::updateCountryPanel()
         m_buildingEditor->setContext(m_view->selected(), m_view->selectedTiles());
 }
 
+static QString guessHoi4Root();
+
 static bool copyDirRecursive(const QString &src, const QString &dst)
 {
     QDir s(src);
@@ -564,8 +574,9 @@ static bool copyDirRecursive(const QString &src, const QString &dst)
 
 void MainWindow::importWorkingCopy()
 {
-    const QString start = m_lastDir.isEmpty() ? QString("/home/a/.steam/debian-installation/steamapps/common/Hearts of Iron IV")
-                                              : QFileInfo(m_lastDir).absolutePath();
+    const QString start = !m_lastDir.isEmpty()
+        ? QFileInfo(m_lastDir).absolutePath()
+        : (m_gameDir.isEmpty() ? guessHoi4Root() : m_gameDir);
     const QString src = QFileDialog::getExistingDirectory(this, "选择游戏根目录或 Mod 根目录（含 map/provinces.bmp）", start);
     if (src.isEmpty()) return;
     if (!QFileInfo::exists(QDir(src).filePath("map/provinces.bmp"))) {
@@ -608,10 +619,59 @@ static bool isGameMapPath(const QString &path)
     return path.contains("/steamapps/common/Hearts of Iron IV", Qt::CaseInsensitive);
 }
 
+static QString guessHoi4Root()
+{
+    const QString home = QDir::homePath();
+    const QStringList candidates = {
+        home + "/.steam/debian-installation/steamapps/common/Hearts of Iron IV",
+        home + "/.steam/steam/steamapps/common/Hearts of Iron IV",
+        home + "/.local/share/Steam/steamapps/common/Hearts of Iron IV",
+        home + "/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Hearts of Iron IV",
+        "/usr/local/steamapps/common/Hearts of Iron IV"
+    };
+    for (const QString &c : candidates)
+        if (QFileInfo::exists(QDir(c).filePath("map/provinces.bmp"))) return c;
+    return home;
+}
+
+void MainWindow::chooseDefaultGameDir(bool firstRun)
+{
+    QString start = m_gameDir.isEmpty() ? guessHoi4Root() : m_gameDir;
+    QString dir;
+    while (true) {
+        dir = QFileDialog::getExistingDirectory(
+            this,
+            firstRun ? "首次运行：选择钢铁雄心 IV 游戏根目录（含 map/provinces.bmp）"
+                     : "选择钢铁雄心 IV 游戏根目录（含 map/provinces.bmp）",
+            start, QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
+        if (dir.isEmpty()) {
+            if (firstRun) {
+                QSettings s("HOI4MapEditor", "MapEditor");
+                s.setValue("firstRunDone", true);
+                statusBar()->showMessage("尚未设置默认游戏目录；可稍后在“文件”菜单中设置。", 8000);
+            }
+            return;
+        }
+        if (QFileInfo::exists(QDir(dir).filePath("map/provinces.bmp"))) break;
+        QMessageBox::warning(this, "目录无效",
+                             QString("该目录下没有 map/provinces.bmp：\n%1\n\n"
+                                     "请选择《钢铁雄心 IV》的游戏根目录。").arg(dir));
+        start = dir;
+    }
+    m_gameDir = QDir(dir).absolutePath();
+    QSettings s("HOI4MapEditor", "MapEditor");
+    s.setValue("gameDir", m_gameDir);
+    if (firstRun) s.setValue("firstRunDone", true);
+    statusBar()->showMessage("默认游戏目录已设置：" + m_gameDir, 8000);
+    if (firstRun && !m_map.loaded)
+        openMapFolder(QDir(m_gameDir).filePath("map"), true);
+}
+
 void MainWindow::openMapDialog()
 {
-    const QString start = m_lastDir.isEmpty() ? QString("/home/a/.steam/debian-installation/steamapps/common/Hearts of Iron IV/map")
-                                              : m_lastDir;
+    const QString start = !m_lastDir.isEmpty()
+        ? m_lastDir
+        : (m_gameDir.isEmpty() ? guessHoi4Root() : m_gameDir);
     const QString dir = QFileDialog::getExistingDirectory(
         this, "选择项目目录（包含 map/ 与 history/states/）或游戏根目录", start,
         QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);

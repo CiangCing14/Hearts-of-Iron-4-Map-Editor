@@ -75,3 +75,11 @@ local_supplies请在编辑器里显示为“本地补给”。
 使除了国家视图外的所有其他视图都具有同样的WASD移动功能。
 
 铁路视图WASD等视图仍然无法移动。
+
+---
+
+结合图片/home/a/Software/Show/MapEditor/docs，在/home/a/Software/Show/MapEditor/README.md内写一个对这个软件的介绍README。
+
+---
+
+回到目录/home/a/Software/MapEditor，要求添加一个第一次开始运行时选择默认钢铁雄心4文件目录的内容。
